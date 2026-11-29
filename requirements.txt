@@ -1,0 +1,6 @@
+streamlit>=1.37.0
+streamlit-webrtc>=0.47.0
+numpy>=1.26.0
+scipy>=1.11.0
+plotly>=5.18.0
+av>=11.0.0
