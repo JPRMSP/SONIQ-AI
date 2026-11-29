@@ -4,7 +4,7 @@ import numpy as np
 import plotly.graph_objects as go
 import plotly.express as px
 import scipy.signal as signal
-from scipy.fft import rfft, rfftfreq
+from scipy.fft import rfft, rfftfreq, dct
 from scipy.linalg import toeplitz
 from collections import deque
 import threading
@@ -23,29 +23,11 @@ st.set_page_config(
     layout="wide"
 )
 
-st.markdown("""
-<style>
-.stApp {
-    background: #0b1020;
-    color: white;
-}
-h1, h2, h3 {
-    color: #75e6da !important;
-}
-[data-testid="stMetric"] {
-    background: #151e35;
-    padding: 15px;
-    border-radius: 12px;
-}
-</style>
-""", unsafe_allow_html=True)
+st.title("SONIQ AI")
+st.header("Real-Time Speech & Music Intelligence Lab")
 
-st.title("🎧 SONIQ AI")
-st.subheader("Real-Time Speech & Music Intelligence Lab")
-
-st.info(
-    "Live speech and music analysis using mathematical "
-    "signal processing. No datasets or pretrained models."
+st.write(
+    "Analyze speech and music using digital signal processing."
 )
 
 with st.sidebar:
@@ -57,13 +39,8 @@ with st.sidebar:
         value=2048
     )
 
-    pitch_min = st.slider(
-        "Minimum pitch (Hz)", 50, 150, 70
-    )
-
-    pitch_max = st.slider(
-        "Maximum pitch (Hz)", 200, 1000, 500
-    )
+    pitch_min = st.slider("Minimum pitch (Hz)", 50, 150, 70)
+    pitch_max = st.slider("Maximum pitch (Hz)", 200, 1000, 500)
 
     noise_threshold = st.slider(
         "Voice activity threshold (dBFS)",
@@ -72,7 +49,7 @@ with st.sidebar:
 
 
 # =====================================
-# SIGNAL PROCESSING
+# SIGNAL PROCESSING FUNCTIONS
 # =====================================
 
 def calculate_rms(x):
@@ -84,6 +61,8 @@ def calculate_db(x):
 
 
 def calculate_zcr(x):
+    if len(x) < 2:
+        return 0.0
     return float(np.mean(np.abs(np.diff(np.signbit(x)))))
 
 
@@ -97,7 +76,7 @@ def calculate_spectral_features(x, sr):
     centroid = np.sum(frequencies * spectrum) / total
 
     bandwidth = np.sqrt(
-        np.sum((frequencies - centroid) ** 2 * spectrum)
+        np.sum(((frequencies - centroid) ** 2) * spectrum)
         / total
     )
 
@@ -108,7 +87,7 @@ def calculate_spectral_features(x, sr):
 
     dominant = frequencies[np.argmax(spectrum)]
 
-    return frequencies, spectrum, centroid, bandwidth, flatness, dominant
+    return frequencies, spectrum, float(centroid), float(bandwidth), float(flatness), float(dominant)
 
 
 def detect_pitch(x, sr):
@@ -133,7 +112,6 @@ def detect_pitch(x, sr):
         return 0.0
 
     section = correlation[minimum:maximum + 1]
-
     peak = np.argmax(section) + minimum
 
     if correlation[peak] < 0.2 * correlation[0]:
@@ -142,7 +120,14 @@ def detect_pitch(x, sr):
     return float(sr / peak)
 
 
+# =====================================
+# LPC FORMANT ESTIMATION
+# =====================================
+
 def calculate_lpc_formants(x, sr, order=16):
+
+    if len(x) <= order + 1:
+        return []
 
     x = signal.lfilter([1, -0.97], [1], x)
     x = x * np.hamming(len(x))
@@ -159,6 +144,7 @@ def calculate_lpc_formants(x, sr, order=16):
     r = ac[:order + 1]
 
     try:
+
         coefficients = np.linalg.solve(
             toeplitz(r[:-1]), -r[1:]
         )
@@ -169,9 +155,7 @@ def calculate_lpc_formants(x, sr, order=16):
 
         roots = roots[np.imag(roots) >= 0]
 
-        frequencies = (
-            np.angle(roots) * sr / (2 * np.pi)
-        )
+        frequencies = np.angle(roots) * sr / (2 * np.pi)
 
         bandwidths = (
             -0.5 * sr / (2 * np.pi)
@@ -186,9 +170,13 @@ def calculate_lpc_formants(x, sr, order=16):
 
         return sorted(formants)[:4]
 
-    except np.linalg.LinAlgError:
+    except (np.linalg.LinAlgError, ValueError):
         return []
 
+
+# =====================================
+# MFCC EXTRACTION - CORRECTED
+# =====================================
 
 def calculate_mfcc(x, sr):
 
@@ -197,8 +185,10 @@ def calculate_mfcc(x, sr):
     if len(x) < n_fft:
         x = np.pad(x, (0, n_fft - len(x)))
 
+    x = x[:n_fft]
+
     spectrum = np.abs(
-        rfft(x[:n_fft] * np.hamming(n_fft))
+        rfft(x * np.hamming(n_fft))
     ) ** 2
 
     def hz_to_mel(f):
@@ -219,31 +209,40 @@ def calculate_mfcc(x, sr):
         (n_fft + 1) * hz_points / sr
     ).astype(int)
 
+    bins = np.clip(
+        bins, 0, len(spectrum) - 1
+    )
+
     bank = np.zeros((24, len(spectrum)))
 
     for i in range(1, 25):
 
         left, center, right = bins[i-1:i+2]
 
-        for j in range(left, min(center, len(spectrum))):
-            if center > left:
+        if center > left:
+            for j in range(left, center):
                 bank[i-1, j] = (j-left)/(center-left)
 
-        for j in range(center, min(right, len(spectrum))):
-            if right > center:
+        if right > center:
+            for j in range(center, right):
                 bank[i-1, j] = (right-j)/(right-center)
 
     energies = np.dot(bank, spectrum)
 
-    return signal.dct(
-        np.log(energies + 1e-10),
+    log_energies = np.log(energies + 1e-10)
+
+    # Correct DCT implementation
+    mfcc = dct(
+        log_energies,
         type=2,
         norm="ortho"
     )[:13]
 
+    return mfcc
+
 
 # =====================================
-# LIVE MICROPHONE PROCESSOR
+# LIVE AUDIO PROCESSOR
 # =====================================
 
 class LiveAudioProcessor(AudioProcessorBase):
@@ -253,23 +252,16 @@ class LiveAudioProcessor(AudioProcessorBase):
         self.lock = threading.Lock()
 
         self.metrics = {}
-
         self.waveform = np.zeros(2048)
-
         self.frequencies = np.zeros(1025)
-
         self.spectrum = np.zeros(1025)
 
         self.spectrogram = deque(maxlen=60)
-
         self.history = deque(maxlen=100)
-
         self.flux_history = deque(maxlen=500)
 
         self.previous_spectrum = None
-
         self.sr = 48000
-
         self.last_update = 0
 
     def recv(self, frame):
@@ -282,10 +274,13 @@ class LiveAudioProcessor(AudioProcessorBase):
                 raw = np.mean(raw, axis=0)
 
             if np.issubdtype(raw.dtype, np.integer):
+
                 info = np.iinfo(raw.dtype)
+
                 audio = raw.astype(np.float32) / max(
                     abs(info.min), info.max
                 )
+
             else:
                 audio = raw.astype(np.float32)
 
@@ -326,7 +321,7 @@ class LiveAudioProcessor(AudioProcessorBase):
                         )
                     )
 
-                    self.flux_history.append(flux)
+                    self.flux_history.append(float(flux))
 
             self.previous_spectrum = normalized
 
@@ -367,8 +362,8 @@ class LiveAudioProcessor(AudioProcessorBase):
 
                 self.last_update = time.time()
 
-        except Exception:
-            pass
+        except Exception as e:
+            print("Audio processing error:", e)
 
         return frame
 
@@ -390,7 +385,7 @@ class LiveAudioProcessor(AudioProcessorBase):
 
 
 # =====================================
-# MICROPHONE INTERFACE
+# MICROPHONE CONNECTION
 # =====================================
 
 @st.cache_resource
@@ -400,7 +395,7 @@ def get_processor():
 
 processor = get_processor()
 
-st.header("🎙️ Live Audio Input")
+st.header("Live Microphone Input")
 
 ctx = webrtc_streamer(
     key="soniq-audio",
@@ -413,9 +408,7 @@ ctx = webrtc_streamer(
     async_processing=True
 )
 
-st.caption(
-    "Click START and allow microphone access."
-)
+st.write("Click START and allow microphone access.")
 
 
 # =====================================
@@ -426,14 +419,13 @@ st.caption(
 def live_dashboard():
 
     data = processor.snapshot()
-
     m = data["metrics"]
 
     if not m or time.time() - data["last_update"] > 5:
-        st.warning("Waiting for microphone input...")
+        st.warning("Waiting for live microphone input...")
         return
 
-    st.header("📊 Audio Intelligence Dashboard")
+    st.header("Audio Intelligence Dashboard")
 
     c1, c2, c3, c4 = st.columns(4)
 
@@ -443,15 +435,12 @@ def live_dashboard():
     )
 
     c2.metric("Loudness", f"{m['db']:.1f} dBFS")
-
-    c3.metric(
-        "Spectral Centroid",
-        f"{m['centroid']:.1f} Hz"
-    )
-
-    c4.metric("ZCR", f"{m['zcr']:.4f}")
+    c3.metric("Spectral Centroid", f"{m['centroid']:.1f} Hz")
+    c4.metric("Zero Crossing Rate", f"{m['zcr']:.4f}")
 
     st.success(f"Audio Status: {m['label']}")
+
+    # WAVEFORM
 
     left, right = st.columns(2)
 
@@ -464,24 +453,27 @@ def live_dashboard():
         fig.add_trace(go.Scatter(
             y=data["waveform"],
             mode="lines",
-            line=dict(color="#36e5d1")
+            name="Waveform"
         ))
 
         fig.update_layout(
-            template="plotly_dark",
             height=280,
-            title="Amplitude vs Samples"
+            title="Amplitude vs Samples",
+            xaxis_title="Samples",
+            yaxis_title="Amplitude"
         )
 
         st.plotly_chart(
             fig,
             use_container_width=True,
-            key="wave"
+            key="waveform_chart"
         )
+
+    # FFT
 
     with right:
 
-        st.subheader("2. FFT Spectrum")
+        st.subheader("2. Frequency Spectrum")
 
         fig = go.Figure()
 
@@ -489,13 +481,12 @@ def live_dashboard():
             x=data["frequencies"],
             y=20*np.log10(data["spectrum"] + 1e-8),
             mode="lines",
-            fill="tozeroy"
+            name="FFT"
         ))
 
         fig.update_layout(
-            template="plotly_dark",
             height=280,
-            title="Frequency Analysis",
+            title="FFT Frequency Analysis",
             xaxis_title="Frequency (Hz)",
             yaxis_title="Magnitude (dB)",
             xaxis_range=[0, min(8000, data["sr"]/2)]
@@ -504,8 +495,10 @@ def live_dashboard():
         st.plotly_chart(
             fig,
             use_container_width=True,
-            key="fft"
+            key="fft_chart"
         )
+
+    # SPECTROGRAM
 
     st.subheader("3. Live Spectrogram")
 
@@ -513,15 +506,17 @@ def live_dashboard():
 
         spec = np.array(data["spectrogram"])
 
+        spec_db = 20*np.log10(spec.T + 1e-8)
+
         fig = go.Figure(
             data=go.Heatmap(
-                z=20*np.log10(spec.T + 1e-8),
-                colorscale="Turbo"
+                z=spec_db,
+                colorscale="Turbo",
+                colorbar=dict(title="Magnitude (dB)")
             )
         )
 
         fig.update_layout(
-            template="plotly_dark",
             height=350,
             xaxis_title="Time Frames",
             yaxis_title="Frequency Bins"
@@ -530,18 +525,18 @@ def live_dashboard():
         st.plotly_chart(
             fig,
             use_container_width=True,
-            key="spectrogram"
+            key="spectrogram_chart"
         )
 
-    st.header("🧠 Speech Analysis")
+    # SPEECH ANALYSIS
+
+    st.header("Speech Signal Analysis")
 
     audio = data["waveform"]
+    sr = data["sr"]
 
-    formants = calculate_lpc_formants(
-        audio, data["sr"]
-    )
-
-    mfcc = calculate_mfcc(audio, data["sr"])
+    formants = calculate_lpc_formants(audio, sr)
+    mfcc = calculate_mfcc(audio, sr)
 
     a, b = st.columns(2)
 
@@ -550,10 +545,12 @@ def live_dashboard():
         st.subheader("4. LPC Formants")
 
         if formants:
+
             for i, f in enumerate(formants):
                 st.metric(f"Formant F{i+1}", f"{f:.1f} Hz")
+
         else:
-            st.info("Try speaking a sustained vowel.")
+            st.info("Speak a sustained vowel such as AAAA.")
 
     with b:
 
@@ -563,23 +560,26 @@ def live_dashboard():
             x=[f"C{i}" for i in range(13)],
             y=mfcc,
             color=mfcc,
-            color_continuous_scale="teal"
+            color_continuous_scale="Viridis"
         )
 
         fig.update_layout(
-            template="plotly_dark",
-            height=280
+            height=280,
+            xaxis_title="MFCC Coefficient",
+            yaxis_title="Coefficient Value"
         )
 
         st.plotly_chart(
             fig,
             use_container_width=True,
-            key="mfcc"
+            key="mfcc_chart"
         )
 
-    st.header("🎵 Music Analysis")
+    # MUSIC ANALYSIS
 
-    flux = np.array(data["flux"])
+    st.header("Music Intelligence")
+
+    flux = np.array(data["flux"], dtype=float)
 
     bpm = 0.0
 
@@ -588,7 +588,10 @@ def live_dashboard():
         flux = flux - np.mean(flux)
 
         ac = signal.correlate(
-            flux, flux, mode="full", method="fft"
+            flux,
+            flux,
+            mode="full",
+            method="fft"
         )
 
         ac = ac[len(ac)//2:]
@@ -607,17 +610,26 @@ def live_dashboard():
             if ac[peak] > 0:
                 bpm = 60 * frame_rate / peak
 
-    x, y, z = st.columns(3)
+    c1, c2, c3 = st.columns(3)
 
-    x.metric("Estimated Tempo", f"{bpm:.1f} BPM" if bpm else "--")
-    y.metric("Bandwidth", f"{m['bandwidth']:.1f} Hz")
-    z.metric("Spectral Flatness", f"{m['flatness']:.4f}")
-
-    st.caption(
-        "Tempo is an approximate estimate from spectral flux."
+    c1.metric(
+        "Estimated Tempo",
+        f"{bpm:.1f} BPM" if bpm else "--"
     )
 
-    st.header("📈 Acoustic Feature Trends")
+    c2.metric(
+        "Spectral Bandwidth",
+        f"{m['bandwidth']:.1f} Hz"
+    )
+
+    c3.metric(
+        "Spectral Flatness",
+        f"{m['flatness']:.4f}"
+    )
+
+    # FEATURE TRENDS
+
+    st.header("Acoustic Feature Trends")
 
     history = data["history"]
 
@@ -637,7 +649,6 @@ def live_dashboard():
         ))
 
         fig.update_layout(
-            template="plotly_dark",
             height=320,
             yaxis=dict(title="Pitch (Hz)"),
             yaxis2=dict(
@@ -650,37 +661,45 @@ def live_dashboard():
         st.plotly_chart(
             fig,
             use_container_width=True,
-            key="trends"
+            key="trend_chart"
         )
 
-    st.header("📥 Download Analysis Report")
+    # DOWNLOAD REPORT
+
+    st.header("Download Analysis Report")
 
     report = f"""
-SONIQ AI AUDIO REPORT
+SONIQ AI - AUDIO ANALYSIS REPORT
 
+Sample Rate: {sr} Hz
 Pitch: {m['pitch']:.2f} Hz
+RMS Energy: {m['rms']:.6f}
 Loudness: {m['db']:.2f} dBFS
-RMS: {m['rms']:.6f}
-Centroid: {m['centroid']:.2f} Hz
-Bandwidth: {m['bandwidth']:.2f} Hz
-Flatness: {m['flatness']:.5f}
-ZCR: {m['zcr']:.5f}
+Spectral Centroid: {m['centroid']:.2f} Hz
+Spectral Bandwidth: {m['bandwidth']:.2f} Hz
+Spectral Flatness: {m['flatness']:.5f}
+Zero Crossing Rate: {m['zcr']:.5f}
 Dominant Frequency: {m['dominant']:.2f} Hz
 Estimated Tempo: {bpm:.2f} BPM
-
-Formants: {formants}
+LPC Formants: {formants}
 MFCC: {np.round(mfcc, 3).tolist()}
-
-Classification: {m['label']}
+Audio Classification: {m['label']}
 """
 
     st.download_button(
-        "Download Report",
-        report,
-        file_name="soniq_report.txt",
+        "Download Audio Report",
+        data=report,
+        file_name="soniq_analysis_report.txt",
         mime="text/plain"
     )
 
 
 if ctx.state.playing:
     live_dashboard()
+
+
+st.divider()
+
+st.write(
+    "SONIQ AI | Speech and Music Signal Processing"
+)
